@@ -49,6 +49,24 @@ IP Pública: `165.227.XX.XX`. Aloja y orquesta los servicios centrales:
 *   **Database Container (MySQL 8.0):** Almacena las tablas históricas y el esquema de Cacti v1.2.31. Expuesto localmente en el puerto `3308` para desarrollo y `3306` internamente.
 *   **Monitor Fibonacci (`fibonacci.py`):** Script independiente que consulta cada 2 segundos a los clientes y escribe en `network.log`. Aplica la serie matemática de Fibonacci para desfasar los re-intentos de ping en caso de pérdidas de conexión.
 
+### Integración de identidad y pruebas locales
+
+La búsqueda por DNI consulta primero la [API RENIEC de Decolecta](https://decolecta.gitbook.io/docs/servicios/integrations-2.md) (`GET /v1/reniec/dni?numero=...`, autenticación `Bearer`) y después vincula el DNI con un cliente/router registrado localmente. La web envía el DNI al backend mediante `POST` (cuerpo JSON), no en la URL. Decolecta verifica los datos personales; no crea una cuenta de Miranet ni asigna un router por sí sola. La búsqueda por número de router sigue usando el registro local.
+
+1. Copia `.env.example` a `.env`, reemplaza `MYSQL_ROOT_PASSWORD` por una contraseña fuerte y configura `DECOLECTA_API_TOKEN` si usarás validación de DNI. No guardes credenciales reales en el código ni las compartas en el navegador.
+2. Levanta la API localmente con Docker Compose. Las peticiones por DNI necesitan conectividad a Decolecta y un token válido; las pruebas automatizadas usan respuestas simuladas y no hacen llamadas externas.
+3. Ejecuta `python -m unittest discover -s tests` para probar la integración HTTP sin usar credenciales reales.
+
+### Clasificación, SNMP y latencia
+
+Las frases inequívocas de pérdida total (`no tengo internet`, `sin conexión`, `caído`, `no navega`) se clasifican como gravedad alta antes de llamar a Ollama. `lento` y `va y viene` se clasifican como gravedad media. Las demás consultas continúan usando Phi-3; sus últimas 20 respuestas se guardan en una caché en memoria, condicionada por el modelo, la consulta, el cliente y las métricas de red relevantes.
+
+Para consultar un router por SNMP, configura en `.env` un mapa JSON de serie a IP, por ejemplo `ROUTER_SNMP_IPS='{"RT000002":"192.168.10.2"}'`. El agente consulta los OID estándar IF-MIB de una interfaz (`ROUTER_SNMP_INTERFACE_INDEX`, por defecto `1`) con la comunidad `ROUTER_SNMP_COMMUNITY`. Usa una comunidad de solo lectura y limita UDP/161 en el firewall a los orígenes autorizados. No se escanean redes: solo se consultan las IP configuradas explícitamente. Si la consulta falla o no hay IP asociada, se usan los datos de `logs/network.log`.
+
+La pérdida derivada de IF-MIB es una estimación a partir de contadores acumulados de errores y descartes frente a paquetes recibidos/enviados; no sustituye una medición de pérdida extremo a extremo. Los errores y timeouts de Decolecta se devuelven al cliente con un mensaje amigable y no interrumpen el servicio.
+
+Para validar escenarios sin hardware, ejecuta `python scripts/simulate_telemetry.py`. Usa `MIRANET_API_BASE_URL` (por defecto `http://127.0.0.1:8000`) y `MIRANET_ROUTER_ID` (por defecto `RT000002`). La opción “Simular CABLE DESCONECTADO” genera telemetría y líneas `interface_status=down`, `packet_loss=100` y `timeout` en `logs/network.log`; es una simulación, no desconecta un cable físico. En una VM aislada también puedes desconectar su adaptador virtual desde el hipervisor para probar el enlace real de esa VM. No pruebes sobre equipos de clientes ni redes en servicio.
+
 ### 2. Nodos Clientes (Agentes)
 Representan los enrutadores de los abonados en droplets independientes de Linux:
 *   **Cliente 1 (RT000002) - IP `146.190.XX.XX`:** En línea. Corre un contenedor `snmp_client` exponiendo métricas del sistema.
@@ -76,6 +94,9 @@ Representan los enrutadores de los abonados en droplets independientes de Linux:
 │   ├── index.css                   # Estilo moderno Glassmorphism
 │   └── index.js                    # WebSockets de audio y lógica cliente
 │
+├── scripts/                        # Utilidades y escenarios locales
+│   └── simulate_telemetry.py       # Simulador de telemetría
+├── tests/                          # Pruebas automatizadas y cliente de prueba
 ├── scratch/                        # Carpeta de herramientas y scripts
 │   └── fibonacci.py                # Script monitor SNMP de clientes
 │

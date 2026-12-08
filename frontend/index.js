@@ -328,7 +328,10 @@ function renderAgentResponse(data) {
 
     // 4. Update Client and Incident Report Cards dynamically (HU-01 / HU-06 / HU-10)
     if (data.client_info) {
-        document.getElementById('val-client-name').textContent = data.client_info.nombre || 'N/A';
+        document.getElementById('val-client-name').textContent =
+            sessionStorage.getItem('verified_client_name') ||
+            data.client_info.nombre ||
+            'N/A';
         document.getElementById('val-client-id').textContent = `${data.client_info.dni || 'N/A'} / ${data.client_info.router_sn || 'N/A'}`;
         document.getElementById('val-client-zone').textContent = data.client_info.zona_nombre || 'N/A';
         

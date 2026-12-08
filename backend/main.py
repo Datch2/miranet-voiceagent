@@ -1,4 +1,5 @@
 import sys
+import asyncio
 import pathlib
 import uuid
 import json
@@ -6,6 +7,7 @@ import logging
 import time
 import os
 import psutil
+import aiomysql
 from contextlib import asynccontextmanager
 
 # Resolve and add parent directory to system path for clean imports of 'backend' package
@@ -15,8 +17,11 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from backend.config import settings
 from backend.db.database import db
+from backend.services.decolecta import DecolectaError
+from backend.utils.client_identity import get_client_by_identifier
 from backend.agents import (
     TranscriberAgent,
     ResponderAgent,
@@ -35,6 +40,12 @@ logger = logging.getLogger("MiranetVoiceAgentServer")
 transcriber = TranscriberAgent()
 responder = ResponderAgent()
 orchestrator: OrchestratorAgent | None = None
+
+
+class ClientLookupRequest(BaseModel):
+    type: str
+    value: str
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -138,20 +149,22 @@ async def health_check():
         status_code=200
     )
 
-@app.get("/api/v1/cliente/buscar", tags=["Cliente"])
-async def buscar_cliente(type: str, value: str):
+@app.post("/api/v1/cliente/buscar", tags=["Cliente"])
+async def buscar_cliente(payload: ClientLookupRequest):
     """
-    Endpoint to validate customer identity (by DNI or Router SN)
-    strictly against the business database.
+    Verify DNI with Decolecta and match it to a locally registered router,
+    or look up a client directly by router serial number.
     """
-    logger.info(f"Client lookup requested: type={type}, value={value}")
+    logger.info(f"Client lookup requested: type={payload.type}")
     try:
-        client = await db.get_client_by_identifier(type, value)
+        client = await get_client_by_identifier(db, payload.type, payload.value)
         if client:
+            client_response = dict(client)
+            client_response.pop("dni", None)
             return JSONResponse(
                 content={
                     "status": "found",
-                    "client": client
+                    "client": client_response
                 },
                 status_code=200
             )
@@ -163,6 +176,16 @@ async def buscar_cliente(type: str, value: str):
                 },
                 status_code=404
             )
+    except DecolectaError as e:
+        return JSONResponse(
+            content={"error": str(e)},
+            status_code=e.status_code
+        )
+    except ValueError as e:
+        return JSONResponse(
+            content={"status": "error", "message": str(e)},
+            status_code=400
+        )
     except Exception as e:
         logger.error(f"Error searching client: {e}", exc_info=True)
         return JSONResponse(
@@ -185,14 +208,12 @@ async def report_telemetry(payload: dict):
     
     try:
         if db.pool_telemetria:
-            import aiomysql
             async with db.pool_telemetria.acquire() as conn:
                 async with conn.cursor() as cur:
                     await cur.execute("INSERT INTO telemetria_snmp (router_id, latencia) VALUES (%s, %s);", (router_id, latency))
                     await conn.commit()
         elif db.use_sqlite:
             import sqlite3
-            import asyncio
             def _insert():
                 conn = sqlite3.connect(db.sqlite_path_telemetria)
                 try:
@@ -224,7 +245,6 @@ async def report_incident(payload: dict):
         
     try:
         if db.pool_telemetria:
-            import aiomysql
             async with db.pool_telemetria.acquire() as conn:
                 async with conn.cursor() as cur:
                     await cur.execute(
@@ -234,7 +254,6 @@ async def report_incident(payload: dict):
                     await conn.commit()
         elif db.use_sqlite:
             import sqlite3
-            import asyncio
             def _insert():
                 conn = sqlite3.connect(db.sqlite_path_telemetria)
                 try:
@@ -258,8 +277,15 @@ async def system_status():
     """
     Diagnostic endpoint to verify both business and telemetry connections.
     """
-    negocio_status = "conectado (port 3307)" if (db.pool_negocio or db.use_sqlite) else "desconectado"
-    telemetria_status = "conectado (port 3307)" if (db.pool_telemetria or db.use_sqlite) else "desconectado"
+    def database_status(pool):
+        if pool:
+            return f"conectado ({settings.DB_HOST}:{settings.DB_PORT})"
+        if db.use_sqlite:
+            return "SQLite fallback activo"
+        return "desconectado"
+
+    negocio_status = database_status(db.pool_negocio)
+    telemetria_status = database_status(db.pool_telemetria)
 
     return JSONResponse(
         content={
@@ -346,7 +372,10 @@ async def websocket_voice_endpoint(
     if not session_id:
         session_id = f"session_{uuid.uuid4().hex[:8]}"
 
-    logger.info(f"New WebSocket client connected. Assigned Session ID: {session_id} (Login: {login_type}={login_value})")
+    logger.info(
+        f"New WebSocket client connected. Assigned Session ID: {session_id} "
+        f"(Login type: {login_type})"
+    )
 
     # Register session in Orchestrator
     try:

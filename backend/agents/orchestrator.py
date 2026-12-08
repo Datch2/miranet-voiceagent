@@ -1,8 +1,14 @@
 import logging
+import re
+import unicodedata
 from backend.db.database import db
 from backend.agents.transcriber import TranscriberAgent
 from backend.agents.responder import ResponderAgent
 from backend.agents.network_monitor import NetworkMonitorAgent
+from backend.config import settings
+from backend.utils.client_identity import get_client_by_identifier
+from backend.utils.network_log import read_router_network_log
+from backend.utils.snmp_client import SNMPClientError, get_router_status
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -19,6 +25,109 @@ class OrchestratorAgent:
         # Store active session contexts in memory
         self.active_sessions = {}
 
+    @staticmethod
+    def _classify_with_rules(text: str) -> dict[str, str] | None:
+        normalized = unicodedata.normalize("NFKD", text.casefold())
+        normalized = "".join(
+            character
+            for character in normalized
+            if not unicodedata.combining(character)
+        )
+        normalized = re.sub(r"\s+", " ", normalized).strip()
+
+        high_severity_terms = (
+            "no tengo internet",
+            "no tengo conexion",
+            "sin conexion",
+            "caido",
+            "no navega",
+        )
+        if any(
+            re.search(rf"\b{re.escape(term)}\b", normalized)
+            for term in high_severity_terms
+        ):
+            return {
+                "nivel_asignado": "alto",
+                "diagnostico_causa_raiz": "Pérdida total de servicio reportada por el cliente",
+                "porcentaje_confianza": "95%",
+                "respuesta_cliente": (
+                    "Entiendo que no tiene conexión. Estoy validando el estado de su "
+                    "router para orientar la atención."
+                ),
+            }
+
+        medium_severity_terms = ("lento", "va y viene")
+        if any(
+            re.search(rf"\b{re.escape(term)}\b", normalized)
+            for term in medium_severity_terms
+        ):
+            return {
+                "nivel_asignado": "medio",
+                "diagnostico_causa_raiz": "Lentitud o intermitencia reportada por el cliente",
+                "porcentaje_confianza": "90%",
+                "respuesta_cliente": (
+                    "Entiendo que el servicio está lento o intermitente. Revisaré "
+                    "las métricas de su router."
+                ),
+            }
+
+        return None
+
+    async def _get_enriched_network_status(self, session: dict) -> dict:
+        client_info = session.get("client_info")
+        network_status = session.get("network_status")
+        net_monitor: NetworkMonitorAgent = session["network_monitor"]
+
+        realtime_latency = 12
+        if net_monitor.packet_intervals:
+            realtime_latency = int(
+                sum(net_monitor.packet_intervals) / len(net_monitor.packet_intervals)
+            )
+
+        realtime_jitter = 2
+        if len(net_monitor.packet_intervals) > 1:
+            realtime_jitter = int(
+                abs(net_monitor.packet_intervals[-1] - net_monitor.packet_intervals[-2])
+            )
+
+        enriched_status = dict(network_status) if network_status else {}
+        enriched_status["realtime_latency_ms"] = realtime_latency
+        enriched_status["realtime_jitter_ms"] = realtime_jitter
+        router_id = client_info.get("router_sn", "RT000002") if client_info else "RT000002"
+        enriched_status["snmp_latency_ms"] = await db.get_latest_router_latency(router_id)
+
+        router_ip = settings.ROUTER_SNMP_IPS.get(router_id)
+        if router_ip:
+            try:
+                snmp_metrics = await get_router_status(
+                    router_ip,
+                    community=settings.ROUTER_SNMP_COMMUNITY,
+                    interface_index=settings.ROUTER_SNMP_INTERFACE_INDEX,
+                )
+            except SNMPClientError as exc:
+                logger.warning(
+                    "SNMP polling failed for configured router %s; using network log fallback: %s",
+                    router_id,
+                    exc,
+                )
+            else:
+                enriched_status.update(snmp_metrics)
+                enriched_status["network_source"] = "snmp"
+                enriched_status["raw_network_logs"] = (
+                    f"SNMP router={router_id} ip={router_ip} "
+                    f"interface_status={snmp_metrics['interface_status']} "
+                    f"packet_loss={snmp_metrics['packet_loss']} "
+                    f"in_errors={snmp_metrics['in_errors']} "
+                    f"out_errors={snmp_metrics['out_errors']}"
+                )
+                return enriched_status
+
+        raw_logs, log_metrics = read_router_network_log(router_id)
+        enriched_status.update(log_metrics)
+        enriched_status["network_source"] = "log"
+        enriched_status["raw_network_logs"] = raw_logs
+        return enriched_status
+
     async def start_session(
         self, 
         session_id: str, 
@@ -26,19 +135,19 @@ class OrchestratorAgent:
         login_value: str | None = None
     ):
         """Initialize resources and database records for a new session."""
-        logger.info(f"Starting session: {session_id} (Login: {login_type}={login_value})")
+        logger.info(f"Starting session: {session_id} (Login type: {login_type})")
         
-        # Log to DB
-        await db.create_conversation(session_id)
-        
-        # Fetch client info from local database using identifier
         client_info = None
+        if bool(login_type) != bool(login_value):
+            raise ValueError("Se requiere tipo y valor de identificador.")
         if login_type and login_value:
-            client_info = await db.get_client_by_identifier(login_type, login_value)
+            client_info = await get_client_by_identifier(db, login_type, login_value)
+            if not client_info:
+                raise ValueError("No existe un cliente registrado para ese identificador.")
             
-        # Fallback default client if lookup yields nothing
+        # Preserve the anonymous demo session when no identifier is supplied.
         if not client_info:
-            logger.info("Client details not found or not provided, loading default customer session.")
+            logger.info("No client identifier provided; loading the demo session.")
             client_info = {
                 "id": 2,
                 "nombre": "Sergio Perez (Consulta General)",
@@ -49,6 +158,8 @@ class OrchestratorAgent:
                 "zona_estado": "operativo"
             }
             
+        await db.create_conversation(session_id)
+
         # Fetch network status parameters for the zone
         network_status = await db.get_network_status_by_zone(client_info["zona_id"])
         
@@ -137,50 +248,19 @@ class OrchestratorAgent:
         # 2. Classify & Respond using active context variables
         c_latency = 0
         client_info = session.get("client_info")
-        network_status = session.get("network_status")
         
-        # Enrich network_status with real-time connection telemetry from network_monitor
-        net_monitor = session["network_monitor"]
-        rt_latency = 12
-        if net_monitor.packet_intervals:
-            rt_latency = int(sum(net_monitor.packet_intervals) / len(net_monitor.packet_intervals))
-        
-        rt_jitter = 2
-        if len(net_monitor.packet_intervals) > 1:
-            rt_jitter = int(abs(net_monitor.packet_intervals[-1] - net_monitor.packet_intervals[-2]))
-            
-        enriched_network_status = dict(network_status) if network_status else {}
-        enriched_network_status["realtime_latency_ms"] = rt_latency
-        enriched_network_status["realtime_jitter_ms"] = rt_jitter
-        router_id = client_info.get("router_sn", "RT000002") if client_info else "RT000002"
-        snmp_latency = await db.get_latest_router_latency(router_id)
-        enriched_network_status["snmp_latency_ms"] = snmp_latency
-
-        # Read last 15 lines from the network.log file (dynamic cross-platform path)
-        raw_logs = ""
-        try:
-            from pathlib import Path
-            project_root = Path(__file__).resolve().parent.parent.parent
-            log_file_path = project_root / "logs" / "network.log"
-            if log_file_path.exists():
-                with open(log_file_path, "r", encoding="utf-8") as f:
-                    lines = f.readlines()
-                    # Filter lines that belong to this client's router SN
-                    client_lines = [line for line in lines if router_id in line]
-                    raw_logs = "".join(client_lines[-15:])
-            else:
-                raw_logs = "No log entries found. Network log file does not exist yet."
-        except Exception as e:
-            raw_logs = f"Error reading network log file: {str(e)}"
-            
-        enriched_network_status["raw_network_logs"] = raw_logs
-
-        result_json, r_latency = await self.responder.generate_response(
-            text=transcription,
-            history=session["history"],
-            client_info=client_info,
-            network_status=enriched_network_status
-        )
+        enriched_network_status = await self._get_enriched_network_status(session)
+        result_json = self._classify_with_rules(transcription)
+        if result_json:
+            r_latency = 0
+            logger.info("Rule-based classification applied: %s", result_json["nivel_asignado"])
+        else:
+            result_json, r_latency = await self.responder.generate_response(
+                text=transcription,
+                history=session["history"],
+                client_info=client_info,
+                network_status=enriched_network_status
+            )
         
         intent = result_json.get("nivel_asignado", "bajo")
         diagnostico = result_json.get("diagnostico_causa_raiz", "Problema general")
@@ -218,7 +298,7 @@ class OrchestratorAgent:
             "dni": client_info.get("dni") if client_info else "N/A",
             "router_sn": client_info.get("router_sn") if client_info else "N/A",
             "zone": client_info.get("zona_nombre") if client_info else "N/A",
-            "network_status": network_status
+            "network_status": enriched_network_status
         })
         await db.create_incident_and_report(
             session_id=session_id,
@@ -256,7 +336,7 @@ class OrchestratorAgent:
                 "responder": r_latency
             },
             "client_info": client_info,
-            "network_status": session["network_status"],
+            "network_status": enriched_network_status,
             "diagnostico_causa_raiz": diagnostico,
             "porcentaje_confianza": f"{confianza_str}%"
         }
@@ -288,50 +368,19 @@ class OrchestratorAgent:
 
         # Respond (Ollama or Hybrid Matcher)
         client_info = session.get("client_info")
-        network_status = session.get("network_status")
         
-        # Enrich network_status with real-time connection telemetry from network_monitor
-        net_monitor = session["network_monitor"]
-        rt_latency = 12
-        if net_monitor.packet_intervals:
-            rt_latency = int(sum(net_monitor.packet_intervals) / len(net_monitor.packet_intervals))
-        
-        rt_jitter = 2
-        if len(net_monitor.packet_intervals) > 1:
-            rt_jitter = int(abs(net_monitor.packet_intervals[-1] - net_monitor.packet_intervals[-2]))
-            
-        enriched_network_status = dict(network_status) if network_status else {}
-        enriched_network_status["realtime_latency_ms"] = rt_latency
-        enriched_network_status["realtime_jitter_ms"] = rt_jitter
-        router_id = client_info.get("router_sn", "RT000002") if client_info else "RT000002"
-        snmp_latency = await db.get_latest_router_latency(router_id)
-        enriched_network_status["snmp_latency_ms"] = snmp_latency
-
-        # Read last 15 lines from the network.log file (dynamic cross-platform path)
-        raw_logs = ""
-        try:
-            from pathlib import Path
-            project_root = Path(__file__).resolve().parent.parent.parent
-            log_file_path = project_root / "logs" / "network.log"
-            if log_file_path.exists():
-                with open(log_file_path, "r", encoding="utf-8") as f:
-                    lines = f.readlines()
-                    # Filter lines that belong to this client's router SN
-                    client_lines = [line for line in lines if router_id in line]
-                    raw_logs = "".join(client_lines[-15:])
-            else:
-                raw_logs = "No log entries found. Network log file does not exist yet."
-        except Exception as e:
-            raw_logs = f"Error reading network log file: {str(e)}"
-            
-        enriched_network_status["raw_network_logs"] = raw_logs
-
-        result_json, r_latency = await self.responder.generate_response(
-            text=transcription,
-            history=session["history"],
-            client_info=client_info,
-            network_status=enriched_network_status
-        )
+        enriched_network_status = await self._get_enriched_network_status(session)
+        result_json = self._classify_with_rules(transcription)
+        if result_json:
+            r_latency = 0
+            logger.info("Rule-based classification applied: %s", result_json["nivel_asignado"])
+        else:
+            result_json, r_latency = await self.responder.generate_response(
+                text=transcription,
+                history=session["history"],
+                client_info=client_info,
+                network_status=enriched_network_status
+            )
         
         intent = result_json.get("nivel_asignado", "bajo")
         diagnostico = result_json.get("diagnostico_causa_raiz", "Problema general")
@@ -369,7 +418,7 @@ class OrchestratorAgent:
             "dni": client_info.get("dni") if client_info else "N/A",
             "router_sn": client_info.get("router_sn") if client_info else "N/A",
             "zone": client_info.get("zona_nombre") if client_info else "N/A",
-            "network_status": network_status
+            "network_status": enriched_network_status
         })
         await db.create_incident_and_report(
             session_id=session_id,
@@ -407,7 +456,7 @@ class OrchestratorAgent:
                 "responder": r_latency
             },
             "client_info": client_info,
-            "network_status": session["network_status"],
+            "network_status": enriched_network_status,
             "diagnostico_causa_raiz": diagnostico,
             "porcentaje_confianza": f"{confianza_str}%"
         }

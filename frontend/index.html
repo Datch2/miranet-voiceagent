@@ -487,30 +487,44 @@
             btnSpinner.style.display = 'block';
             btnText.textContent = 'Verificando...';
 
-            console.log(`[Miranet Authentication] Initiating connection verification callback...`, payload);
+            console.log(`[Miranet Authentication] Verifying ${payload.type}.`);
 
-            // Real fetch lookup against the business database
-            fetch(`/api/v1/cliente/buscar?type=${encodeURIComponent(payload.type)}&value=${encodeURIComponent(payload.value)}`)
-                .then(response => {
+            fetch('/api/v1/cliente/buscar', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            })
+                .then(async response => {
                     btnSubmit.disabled = false;
                     btnSpinner.style.display = 'none';
                     btnText.textContent = 'Verificar Conexión';
-                    
-                    if (response.ok) {
-                        return response.json();
-                    } else if (response.status === 404) {
-                        throw new Error("El abonado no existe en los registros de Miranet.");
-                    } else {
-                        throw new Error("Error en el servidor de autenticación.");
+
+                    const result = await response.json();
+                    if (!response.ok) {
+                        throw new Error(
+                            result.error ||
+                            result.message ||
+                            "Error en el servidor de autenticación."
+                        );
                     }
+                    return result;
                 })
-                .then(data => {
-                    console.log(`[Miranet Authentication] Successful lookup response:`, data);
-                    sessionStorage.setItem('login_type', payload.type);
-                    sessionStorage.setItem('login_value', payload.value);
+                .then(result => {
+                    if (!result.client || !result.client.router_sn) {
+                        throw new Error("No se encontró un router asociado al cliente.");
+                    }
+                    sessionStorage.setItem('login_type', 'RouterSN');
+                    sessionStorage.setItem('login_value', result.client.router_sn);
+                    sessionStorage.setItem(
+                        'verified_client_name',
+                        result.client.nombre_decolecta || result.client.nombre || ''
+                    );
                     window.location.href = 'agent.html';
                 })
                 .catch(err => {
+                    btnSubmit.disabled = false;
+                    btnSpinner.style.display = 'none';
+                    btnText.textContent = 'Verificar Conexión';
                     console.error("[Miranet Authentication] Error:", err);
                     alert(err.message || "Error al conectar con el servidor.");
                 });

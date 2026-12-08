@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from dotenv import load_dotenv
@@ -20,9 +21,17 @@ class Config:
     SUPABASE_URL: str | None = os.getenv("SUPABASE_URL")
     SUPABASE_KEY: str | None = os.getenv("SUPABASE_KEY")
 
+    # Decolecta identity verification
+    DECOLECTA_API_TOKEN: str | None = os.getenv("DECOLECTA_API_TOKEN")
+
     # Ollama Settings
     OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
     OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "mistral")
+
+    # SNMP router polling; map router serial numbers to explicitly configured IPs.
+    ROUTER_SNMP_IPS: dict[str, str] = json.loads(os.getenv("ROUTER_SNMP_IPS", "{}") or "{}")
+    ROUTER_SNMP_COMMUNITY: str = os.getenv("ROUTER_SNMP_COMMUNITY", "public")
+    ROUTER_SNMP_INTERFACE_INDEX: int = int(os.getenv("ROUTER_SNMP_INTERFACE_INDEX", "1"))
 
     # Whisper Local Model Settings
     WHISPER_MODEL_NAME: str = os.getenv("WHISPER_MODEL_NAME", "tiny")
@@ -40,3 +49,8 @@ class Config:
 
 # Instantiate globally
 settings = Config()
+if not isinstance(settings.ROUTER_SNMP_IPS, dict) or not all(
+    isinstance(router_id, str) and isinstance(ip_address, str)
+    for router_id, ip_address in settings.ROUTER_SNMP_IPS.items()
+):
+    raise ValueError("ROUTER_SNMP_IPS must be a JSON object mapping router IDs to IPs.")

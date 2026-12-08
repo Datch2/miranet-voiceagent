@@ -1,7 +1,11 @@
-import time
-import logging
-import httpx
+import hashlib
 import json
+import logging
+import time
+from collections import OrderedDict
+
+import httpx
+
 from backend.config import settings
 
 # Setup logging
@@ -13,6 +17,8 @@ class ResponderAgent:
         self.base_url = settings.OLLAMA_BASE_URL
         self.model = settings.OLLAMA_MODEL
         self.client = httpx.AsyncClient(timeout=60.0)
+        self.response_cache: OrderedDict[str, dict[str, str]] = OrderedDict()
+        self.response_cache_limit = 20
 
     async def close(self):
         """Close the HTTP client."""
@@ -54,6 +60,7 @@ class ResponderAgent:
         if client_info:
             client_desc = f"Nombre: {client_info['nombre']}, DNI: {client_info['dni']}, Router S/N: {client_info['router_sn']}, Zona: {client_info['zona_nombre']} (Estado de Zona: {client_info['zona_estado']})"
         if network_status:
+            network_source = network_status.get("network_source", "log")
             rt_latency = network_status.get("realtime_latency_ms", 12)
             rt_jitter = network_status.get("realtime_jitter_ms", 2)
             snmp_latency = network_status.get("snmp_latency_ms", 15.0)
@@ -97,8 +104,9 @@ class ResponderAgent:
             "Eres el núcleo de Inteligencia Artificial del Agente de Voz de la empresa de telecomunicaciones Miranet SAC (Año 2026). "
             "Tu función es procesar reportes de fallas de internet y actuar de manera síncrona como Operadora Automática y Técnico de Monitoreo.\n\n"
             f"INFORMACIÓN DEL CLIENTE CONECTADO:\n{client_desc}\n\n"
-            f"ESTADO DE MONITOREO DE RED DE LA ZONA (SNMP Mock):\n{net_desc}\n\n"
+            f"ESTADO DE MONITOREO DE RED ({network_source}):\n{net_desc}\n\n"
             f"HISTORIAL DE LOGS DE RED DE SNMP DEL CLIENTE (Manejado por Logs):\n{raw_network_logs}\n\n"
+            "Cuando la fuente sea SNMP, la pérdida calculada es una estimación basada en contadores IF-MIB acumulados de errores y descartes.\n\n"
             f"ESTADO GLOBAL/ZONAL DE RED ACTUAL: '{actual_network_state}'\n\n"
             "### REGLA OBLIGATORIA DE ANÁLISIS PREVIO DE LOGS:\n"
             "Tienes terminantemente prohibido dar un diagnóstico o respuesta al cliente sin realizar un análisis previo de las últimas líneas de logs de red SNMP arriba indicadas.\n"
@@ -159,6 +167,37 @@ class ResponderAgent:
                 "num_predict": 192  # Enough space for structured JSON
             }
         }
+        # Exclude conversation history so a repeated question can reuse its answer.
+        cache_context = {
+            "model": self.model,
+            "text": " ".join(text.casefold().split()),
+            "client_info": client_info,
+            "network_status": {
+                key: network_status.get(key)
+                for key in (
+                    "nombre",
+                    "cpu_usage",
+                    "mem_usage",
+                    "packet_loss",
+                    "interface_status",
+                    "snmp_latency_ms",
+                    "network_source",
+                )
+            }
+            if network_status
+            else None,
+        }
+        cache_material = json.dumps(
+            cache_context,
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        cache_key = hashlib.sha256(cache_material.encode("utf-8")).hexdigest()
+        cached_result = self.response_cache.get(cache_key)
+        if cached_result is not None:
+            self.response_cache.move_to_end(cache_key)
+            logger.info("Returning cached response for an identical request.")
+            return dict(cached_result), 0
 
         try:
             logger.info("Generating structured response from Ollama...")
@@ -186,6 +225,10 @@ class ResponderAgent:
             }
             
             latency_ms = int((time.perf_counter() - start_time) * 1000)
+            self.response_cache[cache_key] = dict(result)
+            self.response_cache.move_to_end(cache_key)
+            if len(self.response_cache) > self.response_cache_limit:
+                self.response_cache.popitem(last=False)
             logger.info(f"Structured response generated in {latency_ms}ms: {result}")
             return result, latency_ms
 
